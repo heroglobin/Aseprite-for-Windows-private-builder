@@ -1,6 +1,8 @@
 # Aseprite for Windows private builder
 Build and release Aseprite for Windows for personal use by using only GitHub.
 
+## READ THIS FIRST
+
 ## License
 This project is distributed under the Unmodified Software License (USL) v1.0.
 
