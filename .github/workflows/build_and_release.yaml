@@ -1,0 +1,587 @@
+name: Build and release Aseprite
+
+# Centrally managed reusable workflow. Only the private caller schedules it.
+on:
+  workflow_call:
+
+# Never run two release pipelines at the same time.
+concurrency:
+  group: aseprite-personal-release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BUILD_TYPE: Release
+  CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+  CALLER_WORKFLOW_SHA: ${{ github.workflow_sha }}
+
+jobs:
+  check-release:
+    name: Validate repository and check the latest release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The collaborators endpoint requires repository write access. No writes
+    # are performed in this job.
+    permissions:
+      contents: write
+    outputs:
+      release-tag: ${{ steps.check.outputs.release-tag }}
+      build-required: ${{ steps.check.outputs.build-required }}
+    steps:
+      - name: Enforce personal repository policy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: &repository_policy |
+          set -euo pipefail
+
+          deny() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          official='heroglobin/Aseprite-for-Windows-private-builder'
+          workflow_path='.github/workflows/run.yaml'
+
+          # Always query live repository metadata; fail closed if GitHub
+          # cannot confirm every condition.
+          repo="$(gh api "repos/$GITHUB_REPOSITORY")" ||
+            deny 'Cannot verify repository metadata.'
+          jq -b -e '.private == true and .visibility == "private"' <<< "$repo" >/dev/null ||
+            deny 'This workflow may only run in a private repository.'
+          jq -b -e '.owner.type == "User"' <<< "$repo" >/dev/null ||
+            deny 'This workflow requires a personally owned repository, not an organization.'
+          owner_id="$(jq -b -er '.owner.id | select(type == "number")' <<< "$repo")" ||
+            deny 'Cannot establish the repository owner.'
+          owner_login="$(jq -b -er '.owner.login | select(type == "string" and length > 0)' <<< "$repo")" ||
+            deny 'Cannot establish the repository owner.'
+          default_branch="$(jq -b -er '.default_branch' <<< "$repo")" ||
+            deny 'Cannot establish the default branch.'
+          [[ "${GITHUB_REF:-}" == "refs/heads/$default_branch" ]] ||
+            deny 'Only the private repository default branch is supported.'
+          [[ "${GITHUB_REPOSITORY,,}" != "${official,,}" ]] ||
+            deny 'Run this workflow in your own private copy, not the public source repository.'
+
+          # GitHub template copies are separate repositories, never forks.
+          jq -b -e '.fork == false' <<< "$repo" >/dev/null ||
+            deny 'Use the official repository template, not a fork.'
+
+          # Verify GitHub's actual template provenance. GraphQL is the fallback
+          # when the REST repository response omits template_repository.
+          template_name="$(jq -b -r '.template_repository.full_name // ""' <<< "$repo")" ||
+            deny 'Cannot inspect the template repository metadata.'
+          if [[ -z "$template_name" ]]; then
+            template_data="$(gh api graphql -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { templateRepository { nameWithOwner } } }' -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}")" ||
+              deny 'Cannot verify the original template repository.'
+            template_name="$(jq -b -er 'if ((.errors // []) | length) > 0 then error("GraphQL template lookup failed") else .data.repository.templateRepository.nameWithOwner | select(type == "string" and length > 0) end' <<< "$template_data")" ||
+              deny 'This repository was not generated from the official template.'
+          fi
+          [[ "${template_name,,}" == "${official,,}" ]] ||
+            deny 'Create your private repository using the official template.'
+
+          # The reusable workflow runs in the caller repository's context.
+          # Require the caller to use the original, byte-identical run.yaml
+          # from the public main branch. Builder updates only change stable.
+          [[ "${CALLER_WORKFLOW_REF:-}" == "$GITHUB_REPOSITORY/$workflow_path@refs/heads/$default_branch" ]] ||
+            deny 'Run the official run.yaml workflow from the private default branch.'
+          [[ "${CALLER_WORKFLOW_SHA:-}" =~ ^[0-9a-f]{40}$ ]] ||
+            deny 'Cannot establish the commit containing the caller workflow.'
+          upstream_file="$(gh api "repos/$official/contents/$workflow_path?ref=main")" ||
+            deny 'Cannot retrieve the official caller workflow.'
+          local_file="$(gh api "repos/$GITHUB_REPOSITORY/contents/$workflow_path?ref=$CALLER_WORKFLOW_SHA")" ||
+            deny 'Cannot retrieve the running caller workflow.'
+          upstream_sha="$(jq -b -er 'select(.type == "file") | .sha | select(test("^[0-9a-f]{40}$"))' <<< "$upstream_file")" ||
+            deny 'Cannot verify the official caller workflow blob.'
+          local_sha="$(jq -b -er 'select(.type == "file") | .sha | select(test("^[0-9a-f]{40}$"))' <<< "$local_file")" ||
+            deny 'Cannot verify the private caller workflow blob.'
+          [[ "$upstream_sha" == "$local_sha" ]] ||
+            deny 'The private run.yaml must be an unmodified copy of the official caller workflow.'
+
+          # Include anonymous contributors and all pages. Allow zero or one contributor.
+          # If present, the contributor must be the repository owner.
+          contributors="$(gh api --paginate "repos/$GITHUB_REPOSITORY/contributors?anon=1&per_page=100" |
+            jq -b -se 'if all(.[]; type == "array") then (add // []) else error("Invalid API response") end')" ||
+            deny 'Cannot verify repository contributors.'
+          jq -b -e --argjson owner "$owner_id" \
+            'type == "array" and length <= 1 and all(.[]; .id == $owner and .type == "User")' \
+            <<< "$contributors" >/dev/null ||
+            deny 'At most one contributor is allowed. If present, the contributor must be the repository owner.'
+
+          # The contributors endpoint is cached. Also inspect the current
+          # default-branch commit authors so a new non-owner commit cannot
+          # pass solely because the contributor list is stale.
+          commits="$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits?per_page=100" |
+            jq -b -se 'if length > 0 and all(.[]; type == "array") then add else error("Invalid API response") end')" ||
+            deny 'Cannot verify the current commit authors.'
+          jq -b -e --argjson owner "$owner_id" 'length > 0 and all(.[]; .author.id == $owner)' \
+            <<< "$commits" >/dev/null ||
+            deny 'All commits on the default branch must be attributed to the repository owner.'
+
+          # Contributors describe commit authors, not repository access.
+          # Prevent other users with access from downloading personal builds.
+          collaborators="$(gh api --paginate "repos/$GITHUB_REPOSITORY/collaborators?affiliation=all&per_page=100" |
+            jq -b -se 'if length > 0 and all(.[]; type == "array") then add else error("Invalid API response") end')" ||
+            deny 'Cannot verify who has access to the private repository.'
+          jq -b -e --argjson owner "$owner_id" \
+            'type == "array" and all(.[]; .id == $owner)' \
+            <<< "$collaborators" >/dev/null ||
+            deny 'No other repository collaborators are permitted.'
+
+          echo "Repository policy verified for owner $owner_login."
+
+      - name: Determine whether to build or repair the latest release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_STATE_FUNCTIONS: &release_state_functions |
+            # Read all release pages and exact matching Git tag references.
+            # API errors must never be treated as missing releases or tags.
+            get_releases() {
+              gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+                jq -b -se --arg tag "$tag" 'if length > 0 and all(.[]; type == "array") then [.[][] | select(.tag_name == $tag)] else error("Invalid releases response") end'
+            }
+            get_tag_refs() {
+              gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+                jq -b -se --arg ref "refs/tags/$tag" 'if length > 0 and all(.[]; type == "array") then [.[][] | select(.ref == $ref)] else error("Invalid tag response") end'
+            }
+            refresh_state() {
+              existing="$(get_releases)" || return 1
+              tag_refs="$(get_tag_refs)" || return 1
+            }
+            valid_tag_ref() {
+              jq -b -e 'length == 1 and
+                (.[0].object.type == "commit" or .[0].object.type == "tag") and
+                (.[0].object.sha | type == "string" and test("^[0-9a-f]{40}$"))' \
+                <<< "$tag_refs" >/dev/null
+            }
+            release_assets_complete() {
+              jq -b -e --arg zip "Aseprite-$tag-Windows-x64-Portable.zip" \
+                     --arg msi "Aseprite-$tag-Windows-x64.msi" '
+                (.assets | type == "array" and length == 2) and
+                any(.assets[]; .name == $zip and .state == "uploaded" and .size > 0) and
+                any(.assets[]; .name == $msi and .state == "uploaded" and .size > 0)
+              ' >/dev/null
+            }
+            release_complete() {
+              jq -b -e 'length == 1 and .[0].draft == false and .[0].prerelease == false' \
+                <<< "$existing" >/dev/null &&
+              jq -b -c '.[0]' <<< "$existing" | release_assets_complete &&
+              jq -b -e --arg title "Aseprite $tag (Personal Build)" \
+                     --argjson official "$upstream" '
+                .[0].name == $title and
+                ((.[0].body // "") | gsub("\r\n"; "\n") | sub("\n+$"; "")) ==
+                (($official.body // "") | gsub("\r\n"; "\n") | sub("\n+$"; ""))
+              ' <<< "$existing" >/dev/null
+            }
+            immutable_release_exists() {
+              jq -b -e 'any(.[]; .immutable == true)' <<< "$existing" >/dev/null
+            }
+        run: |
+          set -euo pipefail
+          source <(printf '%s\n' "$RELEASE_STATE_FUNCTIONS")
+
+          upstream="$(gh api repos/aseprite/aseprite/releases/latest)"
+          tag="$(jq -b -er '.tag_name' <<< "$upstream")"
+          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Unsupported stable Aseprite release tag: $tag"
+            exit 1
+          fi
+          if ! jq -b -e '(.draft == false) and (.prerelease == false)' <<< "$upstream" >/dev/null; then
+            echo '::error::Only stable official releases are supported.'
+            exit 1
+          fi
+          echo "release-tag=$tag" >> "$GITHUB_OUTPUT"
+          refresh_state
+
+          if release_complete && valid_tag_ref; then
+            echo "Both the release page and Git tag for Aseprite $tag are complete."
+            echo 'build-required=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # GitHub prohibits reusing the tag of a deleted immutable release.
+          # Do not destroy an immutable release that cannot be repaired.
+          if immutable_release_exists; then
+            echo '::error::An incomplete immutable release exists. GitHub does not permit reusing its tag after deletion.'
+            exit 1
+          fi
+
+          echo "Aseprite $tag is missing or incomplete; build and repair required."
+          echo 'build-required=true' >> "$GITHUB_OUTPUT"
+
+  build-aseprite:
+    name: Build, test and release Aseprite (Windows x64)
+    needs: check-release
+    if: needs.check-release.outputs.build-required == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.check-release.outputs.release-tag }}
+    steps:
+      - name: Enforce repository policy again before building
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: *repository_policy
+
+      - name: Clone the official tagged source
+        shell: pwsh
+        run: |
+          git clone --depth 1 --recurse-submodules -j8 --branch "$env:RELEASE_TAG" https://github.com/aseprite/aseprite.git
+          if ($LASTEXITCODE -ne 0) { throw 'Aseprite source checkout failed.' }
+
+      - name: Install the matching Skia release
+        working-directory: aseprite
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the Skia URL from the exact LAF revision pinned by this Aseprite tag.
+          skia_url="$(bash laf/misc/skia-url.sh Release | tr -d '\r')"
+          if [[ ! "$skia_url" =~ ^https://github\.com/aseprite/skia/releases/download/[^/]+/Skia-Windows-Release-x64\.zip$ ]]; then
+            echo '::error::Unexpected upstream Skia download URL.'
+            exit 1
+          fi
+          curl --fail --location --retry 3 --output Skia-Windows-Release-x64.zip "$skia_url"
+          mkdir -p skia
+          unzip -q Skia-Windows-Release-x64.zip -d skia
+          test -d skia/out/Release-x64
+
+      - name: Configure and compile Aseprite
+        working-directory: aseprite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Use VS 2022 and the tools supplied by the hosted Windows runner.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $installPath = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $installPath) { throw 'Visual Studio 2022 C++ tools were not found.' }
+          Import-Module (Join-Path $installPath 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Get-Command cmake, ninja -ErrorAction Stop | Out-Null
+
+          $skiaDir = (Resolve-Path 'skia').Path
+          $skiaLibraryDir = (Resolve-Path 'skia/out/Release-x64').Path
+          $cmakeArgs = @(
+            '-S', '.', '-B', 'build', '-G', 'Ninja'
+            "-DCMAKE_BUILD_TYPE=$env:BUILD_TYPE"
+            '-DENABLE_TESTS=OFF'
+            '-DENABLE_SCRIPTING=ON'
+            '-DENABLE_CCACHE=OFF'
+            '-DLAF_BACKEND=skia'
+            "-DSKIA_DIR=$skiaDir"
+            '-DOPENSSL_USE_STATIC_LIBS=ON'
+            "-DSKIA_LIBRARY_DIR=$skiaLibraryDir"
+          )
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed.' }
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { throw 'Aseprite compilation failed.' }
+
+      - name: Stage application files
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'aseprite/build/bin'
+          $payload = Join-Path $env:GITHUB_WORKSPACE 'package/payload'
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'package/dist'
+          New-Item -ItemType Directory -Path $payload, $dist -Force | Out-Null
+          Copy-Item -LiteralPath (Join-Path $bin 'aseprite.exe') -Destination $payload
+          Copy-Item -LiteralPath (Join-Path $bin 'data') -Destination $payload -Recurse
+          # Retain any runtime DLLs alongside the executable.
+          Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File | Copy-Item -Destination $payload
+          # Keep the upstream license with both distributions.
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'aseprite/EULA.txt') -Destination $payload
+          if (-not (Test-Path (Join-Path $payload 'data') -PathType Container)) {
+            throw 'Application data is missing.'
+          }
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          $payload = Join-Path $env:GITHUB_WORKSPACE 'package/payload'
+          $portable = Join-Path $env:GITHUB_WORKSPACE 'package/portable'
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'package/dist'
+          Copy-Item -LiteralPath $payload -Destination $portable -Recurse
+          Set-Content -Path (Join-Path $portable 'aseprite.ini') -Value '# This file is here so Aseprite behaves as a portable program' -Encoding ascii
+          $zip = Join-Path $dist "Aseprite-$env:RELEASE_TAG-Windows-x64-Portable.zip"
+          Push-Location $portable
+          try {
+            7z a -tzip $zip '*'
+            if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP creation failed.' }
+            7z t $zip
+            if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP integrity test failed.' }
+            $extract = Join-Path $env:RUNNER_TEMP 'aseprite-portable-test'
+            7z x $zip "-o$extract" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP extraction test failed.' }
+            foreach ($exe in (Get-ChildItem -LiteralPath $payload -Filter '*.exe' -File -Recurse)) {
+              $relative = [IO.Path]::GetRelativePath($payload, $exe.FullName)
+              $packaged = Join-Path $extract $relative
+              if ((Get-FileHash -LiteralPath $exe.FullName).Hash -ne (Get-FileHash -LiteralPath $packaged).Hash) {
+                throw "Portable ZIP altered a packaged executable: $relative"
+              }
+            }
+            if (-not (Test-Path (Join-Path $extract 'aseprite.ini') -PathType Leaf)) {
+              throw 'Portable configuration is missing.'
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build Windows MSI installer
+        shell: pwsh
+        env:
+          WIX_VERSION: '5.0.2'
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'package'
+          $payload = Join-Path $root 'payload'
+          $dist = Join-Path $root 'dist'
+          $tools = Join-Path $root 'wix-tools'
+
+          # MSI compares three numeric fields only. Fold the fourth field into the third.
+          if ($env:RELEASE_TAG -notmatch '^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$') {
+            throw "Unsupported stable release tag: $env:RELEASE_TAG"
+          }
+          $major = [int]$Matches[1]
+          $minor = [int]$Matches[2]
+          $patch = [int]$Matches[3]
+          $revision = 0
+          if ($Matches.ContainsKey(4)) { $revision = [int]$Matches[4] }
+          if ($major -gt 255 -or $minor -gt 255 -or $patch -gt 655 -or $revision -gt 99 -or ($patch * 100 + $revision) -gt 65535) {
+            throw "Release version is outside the supported MSI version range."
+          }
+          $msiVersion = "$major.$minor.$($patch * 100 + $revision)"
+
+          dotnet tool install wix --tool-path $tools --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'WiX installation failed.' }
+          $wix = Join-Path $tools 'wix.exe'
+          & $wix extension add -g "WixToolset.UI.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'WiX UI extension installation failed.' }
+
+          # Present the upstream Aseprite EULA in the setup wizard.
+          $eula = Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'aseprite/EULA.txt') -Raw -Encoding utf8
+          $rtf = [System.Text.StringBuilder]::new()
+          [void]$rtf.Append('{\rtf1\ansi\uc1\deff0{\fonttbl{\f0 Segoe UI;}}\f0\fs20 ')
+          foreach ($character in ($eula -replace "`r`n", "`n" -replace "`r", "`n").ToCharArray()) {
+            $code = [int]$character
+            if ($code -eq 10) { [void]$rtf.Append('\par '); continue }
+            if ($code -eq 9) { [void]$rtf.Append('\tab '); continue }
+            if ($character -in @('\', '{', '}')) { [void]$rtf.Append('\').Append($character); continue }
+            if ($code -gt 127) {
+              if ($code -gt 32767) { $code -= 65536 }
+              [void]$rtf.Append("\u${code}?")
+              continue
+            }
+            [void]$rtf.Append($character)
+          }
+          [void]$rtf.Append('}')
+          $license = Join-Path $root 'license.rtf'
+          Set-Content -LiteralPath $license -Value $rtf.ToString() -Encoding ascii
+
+          # This MSI uses the normal installed-app configuration, not portable mode.
+          $wxs = Join-Path $root 'Aseprite.wxs'
+          @'
+          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+               xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+            <Package Name="Aseprite (Personal Build)" Manufacturer="Personal Build"
+                     Version="$(var.MsiVersion)" UpgradeCode="B9D32A2D-638E-4FCB-BC99-647BF5367129"
+                     Scope="perMachine" Language="1033" InstallerVersion="500">
+              <MajorUpgrade AllowSameVersionUpgrades="yes"
+                            DowngradeErrorMessage="A newer personal build of Aseprite is already installed." />
+              <MediaTemplate EmbedCab="yes" />
+              <StandardDirectory Id="ProgramFiles64Folder">
+                <Directory Id="INSTALLFOLDER" Name="Aseprite Personal">
+                  <Directory Id="DATADIR" Name="data" />
+                </Directory>
+              </StandardDirectory>
+              <StandardDirectory Id="ProgramMenuFolder" />
+              <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
+                <Component Id="MainExecutable" Guid="*">
+                  <File Id="AsepriteExe" Source="$(var.PayloadDir)\aseprite.exe" KeyPath="yes">
+                    <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder"
+                              Name="Aseprite (Personal Build)" WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+                  </File>
+                </Component>
+                <Component Id="LicenseFile" Guid="*">
+                  <File Id="AsepriteEula" Source="$(var.PayloadDir)\EULA.txt" KeyPath="yes" />
+                </Component>
+                <Files Include="$(var.PayloadDir)\*.dll" />
+              </ComponentGroup>
+              <ComponentGroup Id="ApplicationData" Directory="DATADIR">
+                <Files Include="$(var.PayloadDir)\data\**" />
+              </ComponentGroup>
+              <Feature Id="MainFeature" Title="Aseprite" Level="1">
+                <ComponentGroupRef Id="ApplicationFiles" />
+                <ComponentGroupRef Id="ApplicationData" />
+              </Feature>
+              <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+              <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+            </Package>
+          </Wix>
+          '@ | Set-Content -LiteralPath $wxs -Encoding utf8
+
+          # WiX wildcard harvesting requires a match; DLLs are optional.
+          if (-not (Get-ChildItem -LiteralPath $payload -Filter '*.dll' -File)) {
+            (Get-Content -LiteralPath $wxs -Raw).Replace('    <Files Include="$(var.PayloadDir)\*.dll" />', '') |
+              Set-Content -LiteralPath $wxs -Encoding utf8
+          }
+          $msi = Join-Path $dist "Aseprite-$env:RELEASE_TAG-Windows-x64.msi"
+          & $wix build -arch x64 -ext WixToolset.UI.wixext `
+            -d "MsiVersion=$msiVersion" -d "PayloadDir=$payload" -d "LicenseRtf=$license" `
+            -out $msi $wxs
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $msi -PathType Leaf)) {
+            throw 'MSI build failed.'
+          }
+
+      - name: Test MSI installation and removal
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'package/dist'
+          $msi = Join-Path $dist "Aseprite-$env:RELEASE_TAG-Windows-x64.msi"
+          $target = Join-Path $env:ProgramFiles 'Aseprite Personal'
+          $installLog = Join-Path $env:RUNNER_TEMP 'aseprite-install.log'
+          $uninstallLog = Join-Path $env:RUNNER_TEMP 'aseprite-uninstall.log'
+          $install = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$installLog`"") -Wait -PassThru
+          if ($install.ExitCode -notin @(0, 3010)) {
+            Get-Content -LiteralPath $installLog -Tail 100 -ErrorAction SilentlyContinue
+            throw "MSI installation failed: $($install.ExitCode)"
+          }
+          try {
+            if (-not (Test-Path (Join-Path $target 'aseprite.exe') -PathType Leaf)) { throw 'Installed executable is missing.' }
+            if (-not (Test-Path (Join-Path $target 'data') -PathType Container)) { throw 'Installed data is missing.' }
+            $payload = Join-Path $env:GITHUB_WORKSPACE 'package/payload'
+            foreach ($exe in (Get-ChildItem -LiteralPath $payload -Filter '*.exe' -File -Recurse)) {
+              $relative = [IO.Path]::GetRelativePath($payload, $exe.FullName)
+              $installed = Join-Path $target $relative
+              if ((Get-FileHash -LiteralPath $exe.FullName).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+                throw "MSI altered a packaged executable: $relative"
+              }
+            }
+            if (Test-Path (Join-Path $target 'aseprite.ini')) { throw 'Portable configuration leaked into MSI.' }
+          } finally {
+            $uninstall = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$uninstallLog`"") -Wait -PassThru
+            if ($uninstall.ExitCode -notin @(0, 3010)) {
+              Get-Content -LiteralPath $uninstallLog -Tail 100 -ErrorAction SilentlyContinue
+              throw "MSI removal failed: $($uninstall.ExitCode)"
+            }
+          }
+          if (Test-Path (Join-Path $target 'aseprite.exe')) { throw 'Executable was not removed.' }
+
+      - name: Repair and publish the private release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_POLICY: *repository_policy
+          RELEASE_STATE_FUNCTIONS: *release_state_functions
+        run: |
+          set -euo pipefail
+          source <(printf '%s\n' "$RELEASE_STATE_FUNCTIONS")
+
+          assert_repository_policy() {
+            bash -c "$REPOSITORY_POLICY"
+          }
+
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          # Do not touch releases or tags until both new packages have been
+          # successfully compiled and tested.
+          assert_repository_policy
+          tag="$RELEASE_TAG"
+          [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] ||
+            fail 'Invalid release tag.'
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          dist='package/dist'
+          zip="$dist/Aseprite-$tag-Windows-x64-Portable.zip"
+          msi="$dist/Aseprite-$tag-Windows-x64.msi"
+          [[ -s "$zip" && -s "$msi" ]] || fail 'Both validated release assets are required.'
+
+          # Copy the changelog for the exact official tag, even if a newer
+          # upstream version appears during the Windows build.
+          upstream="$(gh api "repos/aseprite/aseprite/releases/tags/$tag")"
+          jq -b -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false' \
+            <<< "$upstream" >/dev/null || fail 'The upstream release no longer matches the selected stable release.'
+          notes="$(cygpath -u "$RUNNER_TEMP")/aseprite-official-release-notes.md"
+          jq -b -j '.body // ""' <<< "$upstream" > "$notes"
+
+          # Recheck the live state in case another process completed the release
+          # between the initial check and the end of the build.
+          refresh_state
+          if release_complete && valid_tag_ref; then
+            echo "A complete release and tag for $tag already exist. Nothing to repair."
+            exit 0
+          fi
+          if immutable_release_exists; then
+            fail 'Cannot repair or replace an immutable release using the same tag.'
+          fi
+
+          # Repair both objects for this exact tag. Never touch other versions.
+          # Delete the release before its tag; includes a failed draft or an
+          # incomplete published release from previous workflow versions.
+          mapfile -t release_ids < <(jq -b -r '.[].id' <<< "$existing")
+          for release_id in "${release_ids[@]}"; do
+            [[ "$release_id" =~ ^[0-9]+$ ]] || fail 'Unexpected release ID.'
+            assert_repository_policy
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+          done
+
+          tag_refs="$(get_tag_refs)"
+          if jq -b -e 'length > 0' <<< "$tag_refs" >/dev/null; then
+            assert_repository_policy
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag"
+          fi
+
+          refresh_state
+          jq -b -e 'length == 0' <<< "$existing" >/dev/null || fail 'Old release deletion did not complete.'
+          jq -b -e 'length == 0' <<< "$tag_refs" >/dev/null || fail 'Old tag deletion did not complete.'
+
+          # Create the exact Git tag explicitly rather than relying on
+          # implicit tag creation when a draft is published.
+          assert_repository_policy
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" >/dev/null
+          tag_refs="$(get_tag_refs)"
+          valid_tag_ref || fail 'New Git tag was not created.'
+
+          assert_repository_policy
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Aseprite $tag (Personal Build)" --notes-file "$notes" --draft
+
+          assert_repository_policy
+          gh release upload "$tag" "$zip#Windows x64 Portable" \
+            "$msi#Windows x64 MSI" --repo "$GITHUB_REPOSITORY"
+
+          # Require a complete draft plus the real tag, and verify that the
+          # uploaded asset sizes and (when provided) SHA-256 digests match.
+          refresh_state
+          valid_tag_ref || fail 'The Git tag is missing or invalid.'
+          jq -b -e 'length == 1 and .[0].draft == true and .[0].prerelease == false' \
+            <<< "$existing" >/dev/null || fail 'Expected exactly one unpublished draft release.'
+          draft="$(jq -b -c '.[0]' <<< "$existing")"
+          release_assets_complete <<< "$draft" || fail 'The draft does not contain both complete packages.'
+          for file in "$zip" "$msi"; do
+            name="$(basename "$file")"
+            size="$(wc -c < "$file" | tr -d '[:space:]')"
+            digest="$(sha256sum "$file" | cut -d ' ' -f 1)"
+            jq -b -e --arg name "$name" --argjson size "$size" --arg digest "sha256:$digest" '
+              any(.assets[]; .name == $name and .size == $size and
+                ((.digest // "") == "" or .digest == $digest))
+            ' <<< "$draft" >/dev/null || fail "Uploaded asset verification failed: $name"
+          done
+
+          # Only publish after all repository and release checks succeed.
+          assert_repository_policy
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+          assert_repository_policy
+          refresh_state
+          release_complete && valid_tag_ref ||
+            fail 'Post-publication verification of the release page and Git tag failed.'
+          echo "Published private Aseprite $tag release with both packages and a verified Git tag."
