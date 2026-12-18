@@ -10,6 +10,13 @@ In practice, you are permitted to fork this repository to your own private GitHu
 
 If these conditions do not meet your needs, you are welcome to explore alternative solutions or purchase an official copy of Aseprite to support its continued development.
 
+## Features
+- Automatically builds and releases the latest version of Aseprite for Windows. Linux and macOS are not supported, and support for these platforms is not planned.
+- Checks daily for new Aseprite releases and automatically triggers the build and release process when a new version becomes available.
+- Includes the official Aseprite changelog in each release.
+- Notifies you via GitHub's automatic email notifications when a new release is available for download.
+- Provides both a portable Windows ZIP package and an MSI installer. The MSI installer supports upgrading existing installations.
+
 ## License
 This project is licensed under the Unmodified Software License (USL) v1.0.
 
