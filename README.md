@@ -6,7 +6,7 @@ While many similar solutions exist for building and releasing Aseprite, this pro
 
 To preserve these safeguards and their intended purpose, modifications, adaptations and redistribution of modified versions of this project's code are prohibited.
 
-In practice, you are permitted to fork this repository to your own private GitHub repository and use it to build Aseprite for personal use, following the instructions below. This is also how I use this project myself. Compiled builds must remain private at all times and must never be made publicly available or redistributed, even temporarily.
+In practice, you are permitted to fork this repository to your own private GitHub repository and use it to build Aseprite for personal use, following the instructions below. This is also how I use the project myself. Compiled builds must remain private at all times and must never be made publicly available or redistributed, not even temporarily, as suggested by many alternative solutions.
 
 ## License
 This project is licensed under the Unmodified Software License (USL) v1.0.
