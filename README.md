@@ -4,11 +4,11 @@ Build and release Aseprite for Windows for personal use only.
 ## READ THIS FIRST
 
 ## License
-This project is distributed under the Unmodified Software License (USL) v1.0.
+This project is licensed under the Unmodified Software License (USL) v1.0.
 
-You are free to use, execute and redistribute this project in its original, unmodified form.
+Use and redistribution in its original, unmodified form are permitted.
 
-Modifications, adaptations and redistribution of modified versions are prohibited without prior written permission from the copyright holder.
+Modifications, adaptations and redistribution of modified versions are prohibited.
 
 See [LICENSE](LICENSE) for the full license terms.
 
