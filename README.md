@@ -2,7 +2,7 @@
 Build and release Aseprite for Windows for personal use only.
 
 ## Disclaimer
-While many similar solutions exist for building and releasing Aseprite via GitHub, this project is specifically designed to prevent the public availability and redistribution of compiled builds in accordance with Aseprite's licensing terms.
+While many similar solutions exist for building and releasing Aseprite via GitHub, this project is specifically designed to prevent the public availability and redistribution of compiled builds in accordance with [Aseprite's licensing terms](https://github.com/aseprite/aseprite/blob/main/EULA.txt).
 
 To preserve these safeguards and their intended purpose, modifications, adaptations and redistribution of modified versions of this project's code are prohibited.
 
