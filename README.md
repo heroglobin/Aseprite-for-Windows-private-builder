@@ -1,7 +1,12 @@
 # Aseprite for Windows private builder
 Build and release Aseprite for Windows for personal use only.
 
-## READ THIS FIRST
+## Disclaimer
+While many similar solutions exist for building and releasing Aseprite, this project is specifically designed to prevent the public availability and redistribution of compiled builds in accordance with Aseprite's licensing terms.
+
+To preserve these safeguards and their intended purpose, modifications, adaptations and redistribution of modified versions of this project's code are prohibited.
+
+In practice, you are permitted to fork this repository to your own private GitHub repository and use it to build Aseprite for personal use, following the instructions below. This is also how I use this project myself. Compiled builds must remain private at all times and must never be made publicly available or redistributed, even temporarily.
 
 ## License
 This project is licensed under the Unmodified Software License (USL) v1.0.
