@@ -24,6 +24,6 @@ Use and redistribution in its original, unmodified form are permitted.
 
 Modifications, adaptations and redistribution of modified versions are prohibited.
 
-See [LICENSE](LICENSE) for the full license terms.
+See [LICENSE](https://github.com/heroglobin/Aseprite-for-Windows-private-builder/blob/main/LICENSE) for the full license terms.
 
 This project is independent of and is not affiliated with or endorsed by Aseprite or Igara Studio S.A.
