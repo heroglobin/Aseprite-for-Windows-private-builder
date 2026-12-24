@@ -249,8 +249,9 @@ jobs:
           fi
 
           curl --fail --location --retry 3 --output Skia-Windows-Release-x64.zip "$skia_url"
-          mkdir -p skia
-          tar.exe -xf Skia-Windows-Release-x64.zip -C skia
+
+          pwsh -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath "Skia-Windows-Release-x64.zip" -DestinationPath "skia" -Force'
+
           test -d skia/out/Release-x64
 
       - name: Configure and compile Aseprite
