@@ -16,7 +16,7 @@ If these conditions do not meet your needs, you are welcome to explore alternati
 - Automatically detects and repairs missing or incomplete releases and release tags.
 - Includes the official Aseprite changelog in each release.
 - Supports GitHub email notifications when a new release becomes available for download.
-- Provides both a portable Windows ZIP package and an MSI installer. The MSI installer supports upgrades of previous personal builds.
+- Provides both a portable Windows ZIP package and an MSI installer. The MSI installer supports upgrades of previous personal builds, creates a Windows Start menu shortcut and uses the original Aseprite application icon.
 - Validates both packages before publishing a release, including automated MSI installation and uninstallation tests.
 - Enforces strict repository privacy and ownership requirements.
 - Uses a centrally maintained build workflow, allowing improvements and fixes to be applied automatically without modifying your private repository.
@@ -77,7 +77,7 @@ To receive an email when a new release becomes available:
 1. Open your private repository.
 2. Click the **Actions** tab.
 3. If prompted, enable GitHub Actions for your repository.
-4. Select **Build and release Aseprite** in the left-hand menu.
+4. Select **Build and release Aseprite** (`run.yaml`) in the left-hand menu.
 5. Click **Run workflow**.
 6. Make sure the `main` branch is selected.
 7. Click **Run workflow** again to start the build.
@@ -106,11 +106,16 @@ Both packages are unsigned and may trigger Windows SmartScreen warnings.
 
 No further manual intervention is normally required.
 
-The workflow automatically checks for new stable Aseprite versions every day and builds a new release whenever an update becomes available.
+Your private repository automatically checks for new stable
+Aseprite versions every day and builds a new release whenever
+an update becomes available.
 
-Improvements to the centrally maintained build workflow are also applied automatically, without requiring you to update your repository.
+Improvements and fixes to the centrally maintained build
+workflow are automatically included in subsequent builds,
+without requiring you to update your private repository.
 
-You can manually check for updates at any time by repeating step 5.
+You can manually check for updates at any time by repeating
+step 5.
 
 ### Troubleshooting
 
@@ -129,6 +134,24 @@ GitHub Free includes a monthly GitHub Actions usage allowance for private reposi
 
 > [!CAUTION]
 > Compiled Aseprite builds are strictly for personal use. Never make your repository public, share the compiled packages or redistribute them in any way.
+
+#### Rebuilding an existing release
+
+If you want to rebuild an already published Aseprite version,
+for example to benefit from improvements or fixes to the
+build workflow:
+
+1. Open your private repository.
+2. Click **Releases**.
+3. Delete the release you want to rebuild.
+4. Open **Tags** and delete the corresponding version tag.
+5. Start the workflow manually by repeating step 5,
+   or wait for the next scheduled daily check.
+
+The latest stable Aseprite version will be rebuilt using
+the current centrally maintained build workflow.
+
+Do not modify any workflow files in your private repository.
 
 ## License
 This project is licensed under the Unmodified Software License (USL) v1.0.
